@@ -23,6 +23,6 @@ The code supports the following features:
 - Loop - Time (in seconds)
 - Wall-Clock Restart
 
-![alt text](resources\entities.png)  
+![Entities](resources/entities.png)  
 
-![alt text](resources\led-entity.png)
+![LED Entity](resources/led-entity.png)
