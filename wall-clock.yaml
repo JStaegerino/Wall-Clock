@@ -1,1113 +1,490 @@
-substitutions:
-  device_name: eink-weather
-  friendly_name: Eink Weather
+esphome:
+  name: wall-clock
+  friendly_name: Wall Clock
+  on_boot:
+    priority: -100
+    then:
+      # LED-Farbkreis auf gespeicherte Ziffernfarbe setzen und Effekt starten
+      - light.turn_on:
+          id: led_strip
+          red: !lambda 'return float(id(LED_R))/255.0f;'
+          green: !lambda 'return float(id(LED_G))/255.0f;'
+          blue: !lambda 'return float(id(LED_B))/255.0f;'
+          effect: "Clock (Solid)"
+      # Background-Farbkreis auf gespeicherte BG-Farbe setzen
+      - light.turn_on:
+          id: bg_color
+          red: !lambda 'return float(id(BG_R))/255.0f;'
+          green: !lambda 'return float(id(BG_G))/255.0f;'
+          blue: !lambda 'return float(id(BG_B))/255.0f;'
+          brightness: 0.7
+      # Switches aus HA in Globals spiegeln
+      - lambda: |-
+          id(blink_colon_enabled) = id(sw_blink_colon).state;
+          id(use_12h)             = id(sw_12h).state;
+      # Warte auf gueltige Zeit, sonst bleibt nur Hintergrund sichtbar
+      - wait_until:
+          condition:
+            lambda: |-
+              return id(sntp_time).now().is_valid();
 
 esp32:
   board: esp32dev
   framework:
     type: arduino
 
-packages:
-  general_settings: !include general_settings.yaml
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "wall-clock-fallback"
+    password: "changeme123"
 
-button:
-  - platform: shutdown
-    name: "Weather Display - Shutdown"
-  - platform: restart
-    name: "Weather Display - Restart"
-  - platform: template
-    name: "Weather Display - Refresh Screen"
-    entity_category: config
-    on_press:
-      - script.execute: update_screen
+logger:
+api:
 
-# Global variables for detecting if the display needs to be refreshed. (Thanks @paviro!)
-globals:
-  - id: data_updated
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: initial_data_received
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: recorded_display_refresh
-    type: int
-    restore_value: no
-    initial_value: '0'
-
-# Script for updating screen - Refresh display and publish refresh count and time. (Thanks @paviro!)
-script:
-  - id: update_screen
-    then:
-      - lambda: 'id(data_updated) = false;'
-      - logger.log: "Refreshing display..."
-      - component.update: eink_display
-      - lambda: 'id(recorded_display_refresh) += 1;'
-      - lambda: 'id(display_last_update).publish_state(id(esptime).now().timestamp);'
-      
-
-esphome:
-  name: ${device_name} 
-  includes:
-    - includes/calendar_utilities.h
-    - includes/text_utilities.h
-    - includes/time_utilities.h
-    - includes/misc_utilities.h
-  on_boot:
-      priority: 200.0
-      then:
-        - component.update: eink_display
-        - wait_until:
-            condition:
-              lambda: 'return id(data_updated) == true;'
-              # Wait a bit longer so all the items are received
-        - delay: 5s
-        - logger.log: "Initial sensor data received: Refreshing display..."
-        - lambda: 'id(initial_data_received) = true;'
-        - script.execute: update_screen
+ota:
+  - platform: esphome
+    password: !secret ota_password
 
 time:
-  - platform: homeassistant
-    id: esptime
-    timezone: Europe/Zurich
-    on_time:
-      - seconds: 0
-        minutes: /15
-        then:
-          - if:
-              condition:
-                lambda: 'return id(data_updated) == true;'
-              then:
-                - logger.log: "Sensor data updated and activity in home detected: Refreshing display..."
-                - script.execute: update_screen
-              else:
-                - logger.log: "No sensors updated - skipping display refresh."
+  - platform: sntp
+    id: sntp_time
+    timezone: "Europe/Zurich"
 
-deep_sleep:
-  run_duration: 60s     # Zeit zum Booten, Daten empfangen & rendern
-  sleep_duration: 30min
+# -------------------- Globals --------------------
+globals:
+  # Ziffernfarbe
+  - { id: LED_R, type: int, restore_value: yes, initial_value: '200' }
+  - { id: LED_G, type: int, restore_value: yes, initial_value: '0'   }
+  - { id: LED_B, type: int, restore_value: yes, initial_value: '0'   }
+  # Hintergrundfarbe
+  - { id: BG_R,  type: int, restore_value: yes, initial_value: '8'   }
+  - { id: BG_G,  type: int, restore_value: yes, initial_value: '8'   }
+  - { id: BG_B,  type: int, restore_value: yes, initial_value: '8'   }
+  # Optionen
+  - { id: time_dwell,   type: int,  restore_value: yes, initial_value: '7' }
+  - { id: param_dwell,  type: int,  restore_value: yes, initial_value: '3' }
+  - { id: loop_toggle,  type: int,  restore_value: yes, initial_value: '1' }
+  - { id: loop_counter, type: int,  restore_value: yes, initial_value: '0' }
+  - { id: blink_colon_enabled, type: bool, restore_value: yes, initial_value: 'true'  }
+  - { id: use_12h,             type: bool, restore_value: yes, initial_value: 'false' }
 
-json:
-
-sensor:
-# Display refreshes sensor 
+# -------------------- Switches + Mode Controls --------------------
+switch:
   - platform: template
-    name: ${friendly_name} - Display refreshes
-    id: display_refreshes
-    accuracy_decimals: 0    
-    unit_of_measurement: Refreshes
-    state_class: total_increasing
-    entity_category: diagnostic   
-    lambda: |-
-      return id(recorded_display_refresh);               
+    id: sw_blink_colon
+    name: "Blink Colon"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:  { lambda: 'id(blink_colon_enabled) = true;' }
+    turn_off_action: { lambda: 'id(blink_colon_enabled) = false;' }
 
-# Last data update  
   - platform: template
-    name: ${friendly_name} - Last Update
-    device_class: timestamp
-    id: display_last_update
-
-# Weather (temperture, temperature low, rain)
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_temperature_now
-    id: weather_temperature_now
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-  
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_wind_speed_now
-    id: weather_wind_speed_now
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;   
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_temperature_0
-    id: weather_temperature_0
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_templow_0
-    id: weather_templow_0
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_rain_0
-    id: weather_rain_0
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;  
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_apparent_temperature_now
-    id: weather_apparent_temperature_now
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-    
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_temperature_1
-    id: weather_temperature_1
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_templow_1
-    id: weather_templow_1
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_rain_1
-    id: weather_rain_1
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;  
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_temperature_2
-    id: weather_temperature_2
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_templow_2
-    id: weather_templow_2
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_rain_2
-    id: weather_rain_2
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;  
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_temperature_3
-    id: weather_temperature_3
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
- 
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_templow_3
-    id: weather_templow_3
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_rain_3
-    id: weather_rain_3
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;  
- 
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_temperature_4
-    id: weather_temperature_4
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_templow_4
-    id: weather_templow_4
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_rain_4
-    id: weather_rain_4
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;  
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_temperature_5
-    id: weather_temperature_5
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_templow_5
-    id: weather_templow_5
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_rain_5
-    id: weather_rain_5
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;  
-
-# Calendar 
-  - platform: homeassistant
-    entity_id: sensor.esp_calendar_data
-    attribute: closest_end_time
-    id: closest_end_time
-    
-# Text sensors  
-text_sensor:
-# Wifi/Connection Info Sensors  
-  - platform: wifi_info
-    ip_address:
-      name: ${friendly_name} IP Address
-      icon: mdi:ip-network-outline 
-    ssid:
-      name: ${friendly_name} WiFi SSID 
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_condition_now
-    id: weather_condition_now
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_wind_direction_now
-    id: weather_wind_direction_now
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_condition_0
-    id: weather_condition_0
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_day_0
-    id: weather_day_0
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_condition_1
-    id: weather_condition_1
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_day_1
-    id: weather_day_1
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_condition_2
-    id: weather_condition_2
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_day_2
-    id: weather_day_2
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_condition_3
-    id: weather_condition_3
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_day_3
-    id: weather_day_3
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_condition_4
-    id: weather_condition_4
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_day_4
-    id: weather_day_4
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_condition_5
-    id: weather_condition_5
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: weather_day_5
-    id: weather_day_5
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-
- #Sunrise / Sunset
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: sun_next_rising
-    id: sun_next_rising
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
- 
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: sun_next_setting
-    id: sun_next_setting
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
- #Moon phase
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: moon_phase
-    id: moon_phase
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-# Date + day
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: day_full
-    id: day_full
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: day
-    id: day
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;
-
-  - platform: homeassistant
-    entity_id: sensor.e_paper_display_data
-    attribute: datum
-    id: datum
-    on_value: 
-      lambda: |-
-        id(data_updated) = true;  
-
-# Calendar
-  - platform: homeassistant
-    entity_id: sensor.esp_calendar_data
-    attribute: entries
-    id: calendar_json
-    on_value: 
-      lambda: |-
-        id(data_updated) = true; 
-    
-  - platform: homeassistant
-    entity_id: sensor.esp_calendar_data
-    attribute: todays_day_name
-    id: todays_day_name
-    
-  - platform: homeassistant
-    entity_id: sensor.esp_calendar_data
-    attribute: todays_date_month
-    id: todays_date_month         
-
-font:
-  - file: 'fonts/Avenir Medium.ttf'
-    id: font_dag
-    size: 30
-    glyphs: &default-glyphs
-      ['&', '@', '!', ',', '.', '"', '%', '(', ')', '+', '-', '_', ':', '°', '0',
-       '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E',
-       'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S',
-       'T', 'U', 'V', 'W', 'X', 'Y', 'Z', ' ','Ä','Ö','Ü', 'a', 'b', 'c', 'd', 'e', 'f',
-       'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't',
-       'u', 'v', 'w', 'x', 'y', 'z','ä', 'ö', 'ü', '|', '/','''','']      
-
-  - file: 'fonts/Avenir Book.ttf'
-    id: font_datum
-    size: 30 
-    glyphs: *default-glyphs    
-
-  - file: 'fonts/Avenir Medium.ttf'
-    id: font_headings
-    size: 30 
-    glyphs: *default-glyphs    
-
-  - file: 'fonts/Avenir Medium.ttf'
-    id: font_medium_45
-    size: 30
-    glyphs: *default-glyphs  
-
-  - file: 'fonts/Avenir Medium.ttf'
-    id: font_medium_20
-    size: 18
-    glyphs: *default-glyphs  
-
-  - file: 'fonts/Avenir Book.ttf'
-    id: font_normal_text
-    size: 24
-    glyphs: *default-glyphs    
-
-  - file: 'fonts/Avenir Medium.ttf'
-    id: font_medium
-    size: 24
-    glyphs: *default-glyphs      
-
-  - file: 'fonts/Avenir Black.ttf'
-    id: font_bold
-    size: 24
-    glyphs: *default-glyphs   
-
-  - file: 'fonts/Avenir Medium.ttf'
-    id: font_large_bold
-    size: 108
-    glyphs: ['-',' ', '°', '.', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', 'a', 'n']
-
-  - file: 'fonts/Avenir Medium.ttf'
-    id: font_med_large_bold
-    size: 90
-    glyphs: ['-',' ', '°', '.', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', 'a', 'n']
-
-  - file: 'fonts/Avenir Medium.ttf'
-    id: font_degree
-    size: 54
-    glyphs: ['°', 'C', 'F']
-
-  - file: 'fonts/Avenir Medium.ttf'
-    id: font_small
-    size: 18
-    glyphs: *default-glyphs
-
-  - file: 'fonts/Avenir Book.ttf'
-    id: font_footer
-    size: 16
-    glyphs: *default-glyphs
-
-  - file: 'fonts/Avenir Medium.ttf'
-    id: font_footer_normal
-    size: 16
-    glyphs: *default-glyphs
-
-  - file: 'fonts/Avenir Heavy.ttf'
-    id: font_small_bold
-    size: 18
-    glyphs: *default-glyphs
-
-  - file: 'fonts/Avenir Heavy.ttf'
-    id: font_bold_20
-    size: 20
-    glyphs: *default-glyphs
-
-  - file: 'fonts/Avenir Black.ttf'
-    id: font_small_black
-    size: 18    
-    glyphs: *default-glyphs    
-
-  # Include Material Design Icons font
-  # Thanks to https://community.home-assistant.io/t/display-materialdesign-icons-on-esphome-attached-to-screen/199790/16
-  - file: 'fonts/materialdesignicons-webfont.ttf'
-    id: font_mdi_large
-    # size: 96
-    size: 124
-    glyphs: &mdi-weather-glyphs
-      - "\U000F0590" # mdi-weather-cloudy
-      - "\U000F0F2F" # mdi-weather-cloudy-alert
-      - "\U000F0E6E" # mdi-weather-cloudy-arrow-right
-      - "\U000F0591" # mdi-weather-fog
-      - "\U000F0592" # mdi-weather-hail
-      - "\U000F0F30" # mdi-weather-hazy
-      - "\U000F0898" # mdi-weather-hurricane
-      - "\U000F0593" # mdi-weather-lightning
-      - "\U000F067E" # mdi-weather-lightning-rainy
-      - "\U000F0594" # mdi-weather-night
-      - "\U000F0F31" # mdi-weather-night-partly-cloudy
-      - "\U000F0595" # mdi-weather-partly-cloudy
-      - "\U000F0F32" # mdi-weather-partly-lightning
-      - "\U000F0F33" # mdi-weather-partly-rainy
-      - "\U000F0F34" # mdi-weather-partly-snowy
-      - "\U000F0F35" # mdi-weather-partly-snowy-rainy
-      - "\U000F0596" # mdi-weather-pouring
-      - "\U000F0597" # mdi-weather-rainy
-      - "\U000F0598" # mdi-weather-snowy
-      - "\U000F0F36" # mdi-weather-snowy-heavy
-      - "\U000F067F" # mdi-weather-snowy-rainy
-      - "\U000F0599" # mdi-weather-sunny
-      - "\U000F0F37" # mdi-weather-sunny-alert
-      - "\U000F14E4" # mdi-weather-sunny-off
-      - "\U000F059A" # mdi-weather-sunset
-      - "\U000F059B" # mdi-weather-sunset-down
-      - "\U000F059C" # mdi-weather-sunset-up
-      - "\U000F0F38" # mdi-weather-tornado
-      - "\U000F059D" # mdi-weather-windy
-      - "\U000F059E" # mdi-weather-windy-variant
-      - "\U000F0A7A" # mdi-trash-can-outline
-      - "\U000F0E17" # mdi-calendar
-      - "\U000F0083" # mdi-battery-alert
-      - "\U000F0E8E" # calendar-sync
-
-  - file: 'fonts/materialdesignicons-webfont.ttf'
-    id: font_mdi_medium
-    size: 48
-    glyphs: *mdi-weather-glyphs
-
-  - file: 'fonts/materialdesignicons-webfont.ttf'
-    id: font_mdi_medium_small
-    size: 36
-    glyphs: 
-      - "\U000F0E17" # mdi-calendar
-      - "\U000F00F6" # mdi-calendar-today
-      - "\U000F0110" # mdi-cart
-      - "\U000F14DF" # mdi-rocket-launch-outline
-
-  - file: 'fonts/materialdesignicons-webfont.ttf'
-    id: font_mdi_small
-    size: 30
-    glyphs:
-      - "\U000F059A" # mdi-weather-sunset
-      - "\U000F059B" # mdi-weather-sunset-down
-      - "\U000F059C" # mdi-weather-sunset-up
-      - "\U000F059D" # mdi-weather-windy
-      - "\U000F10C3" # mdi-thermometer-low
-      - "\U000F10C2" # mdi-thermometer-high
-      - "\U000F0E05" # mdi-thermometer-plus
-      - "\U000F0E04" # mdi-thermometer-minus
-      - "\U000F0E03" # mdi-thermometer-chevron-up
-      - "\U000F0E02" # mdi-thermometer-chevron-down    
-      - "\U000F050F" # mdi-thermometer
-      - "\U000F0E0A" # mdi-water-outline
-      - "\U000F058E" # mdi-water-percent
-      - "\U000F1B0F" # mdi-temp_auto
-
-  - file: 'fonts/materialdesignicons-webfont.ttf'
-    id: font_mdi_footer
-    size: 18
-    glyphs:
-      - "\U000F0079" # mdi-battery
-      - "\U000F007A" # mdi-battery-10
-      - "\U000F007B" # mdi-battery-20
-      - "\U000F007C" # mdi-battery-30
-      - "\U000F007D" # mdi-battery-40
-      - "\U000F007E" # mdi-battery-50
-      - "\U000F007F" # mdi-battery-60
-      - "\U000F0080" # mdi-battery-70
-      - "\U000F0081" # mdi-battery-80
-      - "\U000F0082" # mdi-battery-90
-      - "\U000F06B0" # mdi-update
-      - "\U000F0450" # mdi-refresh
-   
-  - file: 'fonts/moon_phases.ttf'
-    id: font_moon
-    size: 30
-    glyphs: ['0', '@', 'G', 'T', 'W', 'Q', 'D', 'J']
-
-# Pins for Waveshare ePaper ESP Board
-spi:
-  clk_pin: GPIO13
-  mosi_pin: GPIO14
-
-# Now render everything on the ePaper screen.    
-display:
-  - platform: waveshare_epaper
-    id: eink_display
-    cs_pin: GPIO15
-    dc_pin: GPIO27
-    busy_pin: 
-      number: GPIO25
-      inverted: true 
-    reset_pin: GPIO26
-    reset_duration: 2ms
-    model: 7.50inV2p
-    update_interval: never
-    full_update_every: 1
-    rotation: 180°
-    lambda: |-
-      it.fill(Color::WHITE);
-
-      std::map<std::string, std::string> moon_icon_map
-        {
-          {"first_quarter", "G"},
-          {"full_moon", "@"},
-          {"last_quarter", "T"},
-          {"new_moon", "0"},
-          {"waning_crescent", "W"},
-          {"waning_gibbous", "Q"},
-          {"waxing_crescent", "D"},
-          {"waxing_gibbous", "J"},
-          
-        };
-
-      std::map<std::string, std::string> moon_description
-        {
-          {"first_quarter", "Erstes Viertel"},
-          {"full_moon", "Vollmond"},
-          {"last_quarter", "Letztes Viertel"},
-          {"new_moon", "Neumond"},
-          {"waning_crescent", "Abnehmende Sichel"},
-          {"waning_gibbous", "Abnehmender Mond"},
-          {"waxing_crescent", "Zunehmende Sichel"},
-          {"waxing_gibbous", "Zunehmender Mond"}
-          
-        };
-
-      // Map weather states to MDI characters.
-      std::map<std::string, std::string> weather_icon_map
-        {
-          {"cloudy", "\U000F0590"},
-          {"cloudy-alert", "\U000F0F2F"},
-          {"cloudy-arrow-right", "\U000F0E6E"},
-          {"fog", "\U000F0591"},
-          {"hail", "\U000F0592"},
-          {"hazy", "\U000F0F30"},
-          {"hurricane", "\U000F0898"},
-          {"lightning", "\U000F0593"},
-          {"lightning-rainy", "\U000F067E"},
-          {"night", "\U000F0594"},
-          {"clear-night", "\U000F0594"},
-          {"night-partly-cloudy", "\U000F0F31"},
-          {"partlycloudy", "\U000F0595"},
-          {"partly-lightning", "\U000F0F32"},
-          {"partly-rainy", "\U000F0F33"},
-          {"partly-snowy", "\U000F0F34"},
-          {"partly-snowy-rainy", "\U000F0F35"},
-          {"pouring", "\U000F0596"},
-          {"rainy", "\U000F0597"},
-          {"snowy", "\U000F0598"},
-          {"snowy-heavy", "\U000F0F36"},
-          {"snowy-rainy", "\U000F067F"},
-          {"sunny", "\U000F0599"},
-          {"sunny-alert", "\U000F0F37"},
-          {"sunny-off", "\U000F14E4"},
-          {"sunset", "\U000F059A"},
-          {"sunset-down", "\U000F059B"},
-          {"sunset-up", "\U000F059C"},
-          {"tornado", "\U000F0F38"},
-          {"windy", "\U000F059D"},
-          {"windy-variant", "\U000F059E"},
-        };
-
-      int xres = it.get_width();
-      int yres = it.get_height();   
-
-      // Fill background in black.
-      it.fill(COLOR_OFF);
-
-      // Weather Section
-      int wy_offset = 0; //weather y offset
-      int column2_x_offset = 120;
-      int column3_x_offset = 180;
-
-
-      //  WEATHER STATE ICON
-      it.printf(80, wy_offset, id(font_mdi_large), TextAlign::TOP_CENTER, "%s", weather_icon_map[id(weather_condition_now).state.c_str()].c_str());
-      // TEMPERATURE
-      it.printf(330, wy_offset+15, id(font_large_bold), TextAlign::TOP_RIGHT, "%.0f", id(weather_temperature_now).state);
-      it.print(330, wy_offset+15, id(font_degree), TextAlign::TOP_LEFT, "°C");   
-
-      int w_x_offset = 10;  
-      int w_y_offset = 160;   
-
-      //  Print rain
-      it.printf(w_x_offset, w_y_offset, id(font_mdi_small), TextAlign::CENTER_LEFT, "\U000F0E0A");
-      it.printf(w_x_offset+35, w_y_offset, id(font_small_bold), TextAlign::CENTER_LEFT, "%.1f mm", id(weather_rain_0).state);  
-
-      w_x_offset += column2_x_offset; 
-
-      //  Print temp low | high
-      it.printf(w_x_offset, w_y_offset, id(font_mdi_small), TextAlign::CENTER_LEFT, "\U000F050F");
-      it.printf(w_x_offset+35, w_y_offset, id(font_small_bold), TextAlign::CENTER_LEFT, "%.0f°C | %.0f°C", id(weather_templow_0).state, id(weather_temperature_0).state);
-
-      w_x_offset += column3_x_offset; 
-
-      w_x_offset = 10; 
-      w_y_offset += 45;      
-
-      //  Print sunrise
-      it.printf(w_x_offset, w_y_offset, id(font_mdi_small),  TextAlign::CENTER_LEFT, "\U000F059C");
-      it.printf(w_x_offset+35, w_y_offset, id(font_small_bold), TextAlign::CENTER_LEFT, "%s", id(sun_next_rising).state.c_str());
-
-      w_x_offset += column2_x_offset; 
-
-      //  Print windspeed
-      it.printf(w_x_offset, w_y_offset, id(font_mdi_small), TextAlign::CENTER_LEFT, "\U000F059D");
-      it.printf(w_x_offset+35, w_y_offset, id(font_small_bold), TextAlign::CENTER_LEFT, "%.1f km/h (%s)", id(weather_wind_speed_now).state, id(weather_wind_direction_now).state.c_str());
-
-      w_x_offset += column3_x_offset; 
-
-      w_x_offset = 10; 
-      w_y_offset += 45; 
-
-      //  Print sunset
-      it.printf(w_x_offset, w_y_offset, id(font_mdi_small), TextAlign::CENTER_LEFT, "\U000F059B");
-      it.printf(w_x_offset+35, w_y_offset, id(font_small_bold), TextAlign::CENTER_LEFT, "%s", id(sun_next_setting).state.c_str());
-      w_x_offset += column2_x_offset; 
-
-      //  Print moon
-      it.printf(w_x_offset, w_y_offset, id(font_moon), TextAlign::CENTER_LEFT, "%s", moon_icon_map[id(moon_phase).state.c_str()].c_str());
-      it.printf(w_x_offset+35, w_y_offset, id(font_small_bold), TextAlign::CENTER_LEFT, "%s", moon_description[id(moon_phase).state.c_str()].c_str());             
-    
-      // Weather forecast section
-      int forecast_yoffset = 300;
-      int fcst_xstart = 45;
-      int fcst_offset = 80;
-
-      it.printf(fcst_xstart, forecast_yoffset,    id(font_small_black), TextAlign::TOP_CENTER, "%s", id(weather_day_1).state.c_str());
-      it.printf(fcst_xstart, forecast_yoffset+20, id(font_mdi_medium), TextAlign::TOP_CENTER, "%s", weather_icon_map[id(weather_condition_1).state.c_str()].c_str());
-      it.printf(fcst_xstart, forecast_yoffset+72, id(font_small_bold), TextAlign::TOP_CENTER, "%.0f°c", id(weather_temperature_1).state);
-      it.printf(fcst_xstart, forecast_yoffset+100, id(font_small), TextAlign::TOP_CENTER, "%.0f°c", id(weather_templow_1).state);
-      it.printf(fcst_xstart, forecast_yoffset+128, id(font_small), TextAlign::TOP_CENTER, "%.1fmm", id(weather_rain_1).state);
-
-      fcst_xstart += fcst_offset;
-      it.printf(fcst_xstart, forecast_yoffset,    id(font_small_black), TextAlign::TOP_CENTER, "%s", id(weather_day_2).state.c_str());
-      it.printf(fcst_xstart, forecast_yoffset+20, id(font_mdi_medium), TextAlign::TOP_CENTER, "%s", weather_icon_map[id(weather_condition_2).state.c_str()].c_str());
-      it.printf(fcst_xstart, forecast_yoffset+72, id(font_small_bold), TextAlign::TOP_CENTER, "%.0f°c", id(weather_temperature_2).state);
-      it.printf(fcst_xstart, forecast_yoffset+100, id(font_small), TextAlign::TOP_CENTER, "%.0f°c", id(weather_templow_2).state);
-      it.printf(fcst_xstart, forecast_yoffset+128, id(font_small), TextAlign::TOP_CENTER, "%.1fmm", id(weather_rain_2).state);
-
-      fcst_xstart += fcst_offset;
-      it.printf(fcst_xstart, forecast_yoffset,    id(font_small_black), TextAlign::TOP_CENTER, "%s", id(weather_day_3).state.c_str());
-      it.printf(fcst_xstart, forecast_yoffset+20, id(font_mdi_medium), TextAlign::TOP_CENTER, "%s", weather_icon_map[id(weather_condition_3).state.c_str()].c_str());
-      it.printf(fcst_xstart, forecast_yoffset+72, id(font_small_bold), TextAlign::TOP_CENTER, "%.0f°c", id(weather_temperature_3).state);
-      it.printf(fcst_xstart, forecast_yoffset+100, id(font_small), TextAlign::TOP_CENTER, "%.0f°c", id(weather_templow_3).state);
-      it.printf(fcst_xstart, forecast_yoffset+128, id(font_small), TextAlign::TOP_CENTER, "%.1fmm", id(weather_rain_3).state);
-
-      fcst_xstart += fcst_offset;
-      it.printf(fcst_xstart, forecast_yoffset,    id(font_small_black), TextAlign::TOP_CENTER, "%s", id(weather_day_4).state.c_str());
-      it.printf(fcst_xstart, forecast_yoffset+20, id(font_mdi_medium), TextAlign::TOP_CENTER, "%s", weather_icon_map[id(weather_condition_4).state.c_str()].c_str());
-      it.printf(fcst_xstart, forecast_yoffset+72, id(font_small_bold), TextAlign::TOP_CENTER, "%.0f°c", id(weather_temperature_4).state);
-      it.printf(fcst_xstart, forecast_yoffset+100, id(font_small), TextAlign::TOP_CENTER, "%.0f°c", id(weather_templow_4).state);
-      it.printf(fcst_xstart, forecast_yoffset+128, id(font_small), TextAlign::TOP_CENTER, "%.1fmm", id(weather_rain_4).state);
-
-      fcst_xstart += fcst_offset;
-      it.printf(fcst_xstart, forecast_yoffset,    id(font_small_black), TextAlign::TOP_CENTER, "%s", id(weather_day_5).state.c_str());
-      it.printf(fcst_xstart, forecast_yoffset+20, id(font_mdi_medium), TextAlign::TOP_CENTER, "%s", weather_icon_map[id(weather_condition_5).state.c_str()].c_str());
-      it.printf(fcst_xstart, forecast_yoffset+72, id(font_small_bold), TextAlign::TOP_CENTER, "%.0f°c", id(weather_temperature_5).state);
-      it.printf(fcst_xstart, forecast_yoffset+100, id(font_small), TextAlign::TOP_CENTER, "%.0f°c", id(weather_templow_5).state);
-      it.printf(fcst_xstart, forecast_yoffset+128, id(font_small), TextAlign::TOP_CENTER, "%.1fmm", id(weather_rain_5).state);
-
-      // Refresh Timestamp
-      time_t time_now = id(esptime).now().timestamp;
-      char str[32];
-      strftime(str, sizeof(str), "%H:%M %d.%m.%Y", localtime(&time_now));
-      it.printf(xres/4, forecast_yoffset+160, id(font_small), COLOR_ON, TextAlign::TOP_CENTER, "Aktualisiert am %s", str);
-
-      
-
-
-      // Draw vertical line between weather and calendar
-      it.line(415, 10, 415, 470);  
-
-      // Calendar section
-      auto time = id(esptime).now();
-      int cal_xstart = 440;
-      int cal_ystart = 25;
-
-      // Calculate today date width
-      int day_of_month_width = get_text_width( & it, id(font_med_large_bold), "%d", time.day_of_month);
-      int todays_day_name_width = get_text_width( & it, id(font_small), "%s", id(todays_day_name).state.c_str());
-      int month_width = get_text_width( & it, id(font_small), "%s", id(todays_date_month).state.c_str());
-      
-      int todays_date_widths[3] = {day_of_month_width, todays_day_name_width, month_width};
-      int max_todays_date_width = find_max_in_array(todays_date_widths, 3);
-      int day_name_height = get_text_height( & it, id(font_small), "%s", id(todays_day_name).state.c_str());
-      int date_height = get_text_height( & it, id(font_med_large_bold), "%d", time.day_of_month);
-      int day_date_offset = cal_ystart+day_name_height+10;
-      int year_offset = day_date_offset+date_height-20;
-
-
-      it.printf(cal_xstart + max_todays_date_width / 2, cal_ystart, id(font_small), TextAlign::TOP_CENTER, "%s", id(todays_day_name).state.c_str());
-      it.printf(cal_xstart + max_todays_date_width / 2, day_date_offset, id(font_med_large_bold), TextAlign::TOP_CENTER, "%d", time.day_of_month);
-      it.printf(cal_xstart + max_todays_date_width / 2, year_offset, id(font_small), TextAlign::TOP_CENTER, "%s", id(todays_date_month).state.c_str());
-
-      
-      // Draw Calendar
-
-      int calendar_x_pos = cal_xstart + max_todays_date_width + 40;
-      int calendar_y_pos = cal_ystart + 15;
-      int days_padding_bottom = 5;
-      int circle_size = 11;
-      int cell_size_width = 35;
-      int cell_size_height = 24;
-
-      // Wenn zweistellige Tageszahl → enger machen
-      if (time.day_of_month >= 10) {
-        cell_size_width = 33;
-        calendar_x_pos -= 10;
-      }
-
-      auto color_background = Color::BLACK;
-      char cal[7][7][3]; // Tages-Grid inkl. Header
-      int days_line_left_position = 0;
-      int days_line_right_position = 0;
-
-      // Matrix generieren mit Montag als Wochenstart
-      get_calendar_matrix(time.year, time.month, cal);
-
-      for (int i = 0; i < 7; i++) {
-        for (int j = 0; j < 7; j++) {
-          int x_pos = calendar_x_pos + cell_size_width * j;
-          int y_pos = calendar_y_pos + cell_size_height * i;
-
-          if (i == 0) {
-            // Header (Wochentage)
-            it.printf(x_pos, y_pos, id(font_small_bold), TextAlign::CENTER, "%s", cal[i][j]);
-
-            // Trennlinien-Anfang und -Ende merken
-            if (j == 0) {
-              days_line_left_position = x_pos - (get_text_width(&it, id(font_footer_normal), "%s", cal[i][j]) / 2);
-            } else if (j == 6) {
-              days_line_right_position = x_pos + (get_text_width(&it, id(font_footer_normal), "%s", cal[i][j]) / 2);
-            }
-
-          } else {
-            // Tageszahlen
-            y_pos += days_padding_bottom;
-            if (atoi(cal[i][j]) == time.day_of_month) {
-              // Heutiger Tag hervorheben
-              it.filled_circle(x_pos, y_pos - 3, circle_size);
-              it.printf(x_pos, y_pos, id(font_footer_normal), color_background, TextAlign::CENTER, "%s", cal[i][j]);
+    id: sw_12h
+    name: "12h Mode"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:  { lambda: 'id(use_12h) = true;' }
+    turn_off_action: { lambda: 'id(use_12h) = false;' }
+
+select:
+  - platform: template
+    name: "Clock Display Mode"
+    id: display_mode
+    options: ["time", "date", "loop"]
+    initial_option: "time"
+    optimistic: true
+    restore_value: true
+
+number:
+  - platform: template
+    name: "Loop - Time (s)"
+    min_value: 1
+    max_value: 60
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 7
+    set_action: { lambda: 'id(time_dwell) = (int)x;' }
+
+  - platform: template
+    name: "Loop - Date (s)"
+    min_value: 1
+    max_value: 60
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 3
+    set_action: { lambda: 'id(param_dwell) = (int)x;' }
+
+button:
+  - platform: restart
+    name: "Wall-Clock - Restart"
+
+# -------------------- Background-Farbkreis (sichtbar) --------------------
+output:
+  - platform: template
+    id: out_bg_r
+    type: float
+    write_action: { lambda: 'id(BG_R) = int(state * 255.0f);' }
+  - platform: template
+    id: out_bg_g
+    type: float
+    write_action: { lambda: 'id(BG_G) = int(state * 255.0f);' }
+  - platform: template
+    id: out_bg_b
+    type: float
+    write_action: { lambda: 'id(BG_B) = int(state * 255.0f);' }
+
+light:
+  - platform: neopixelbus
+    id: led_strip
+    name: "LED"
+    variant: WS2812
+    method: ESP32_I2S_0
+    pin: GPIO16
+    num_leds: 120
+    restore_mode: ALWAYS_ON
+
+    effects:
+      # --- feste Ziffernfarbe aus LED-Farbkreis ---
+      - addressable_lambda:
+          name: "Clock (Solid)"
+          update_interval: 1s
+          lambda: |-
+            const int N = it.size();
+
+            auto clampN = [&](int i)->int { return i < 0 ? 0 : (i >= N ? N - 1 : i); };
+            auto draw_range = [&](int a, int b, const Color &c){
+              int s=a, e=b; if (s>e) { int t=s; s=e; e=t; }
+              s = clampN(s); e = clampN(e);
+              for (int i=s; i<=e; i++) it[i] = c;
+            };
+
+            // Map to hardware order: tausche G/B falls noetig
+            auto hw = [&](int r, int g, int b) -> Color { return Color(r, b, g); };
+            // Wenn dein Strip korrekt ist:  auto hw = [&](int r,int g,int b){ return Color(r,g,b); };
+
+            // Hintergrund malen
+            auto clear_bg = [&](){
+              Color bg = hw(id(BG_R), id(BG_G), id(BG_B));
+              for (int i=0; i<N; i++) it[i] = bg;
+            };
+
+            const auto &cv = id(led_strip).current_values;
+            int rr = int(cv.get_red()   * 255.0f);
+            int gg = int(cv.get_green() * 255.0f);
+            int bb = int(cv.get_blue()  * 255.0f);
+            const Color CLED = hw(rr, gg, bb);
+
+
+            auto digit = [&](int d, int off){
+              switch (d) {
+                case 0: draw_range(0+off,11+off,CLED); draw_range(16+off,27+off,CLED); break;
+                case 1: draw_range(0+off, 3+off,CLED); draw_range(16+off,19+off,CLED); break;
+                case 2: draw_range(0+off, 7+off,CLED); draw_range(12+off,15+off,CLED); draw_range(20+off,27+off,CLED); break;
+                case 3: draw_range(0+off, 7+off,CLED); draw_range(12+off,23+off,CLED); break;
+                case 4: draw_range(0+off, 3+off,CLED); draw_range( 8+off,19+off,CLED); break;
+                case 5: draw_range(4+off,23+off,CLED); break;
+                case 6: draw_range(4+off,27+off,CLED); break;
+                case 7: draw_range(0+off, 7+off,CLED); draw_range(16+off,19+off,CLED); break;
+                case 8: draw_range(0+off,27+off,CLED); break;
+                case 9: draw_range(0+off,23+off,CLED); break;
+                default: break;
+              }
+            };
+
+            auto colon = [&](){
+              if (58 < N) it[58] = CLED;
+              if (61 < N) it[61] = CLED;
+            };
+            auto dash = [&](){
+              if (57 < N) it[57] = CLED;
+              if (62 < N) it[62] = CLED;
+            };
+
+            auto now = id(sntp_time).now();
+            if (!now.is_valid()) { clear_bg(); return; }
+
+            // Loop-Modus
+            static uint32_t last_toggle_ms = 0;
+            if (id(display_mode).state == "loop") {
+              uint32_t dwell_ms = ((id(loop_toggle) == 1) ? id(time_dwell) : id(param_dwell)) * 1000U;
+              uint32_t now_ms = millis();
+              if (last_toggle_ms == 0) last_toggle_ms = now_ms;
+              if (now_ms - last_toggle_ms >= dwell_ms) {
+                id(loop_toggle) = (id(loop_toggle) == 1) ? 2 : 1;
+                last_toggle_ms = now_ms;
+              }
             } else {
-              it.printf(x_pos, y_pos, id(font_footer_normal), TextAlign::CENTER, "%s", cal[i][j]);
+              // explizit time/date -> loop_toggle passend setzen und Timer resetten
+              id(loop_toggle) = (id(display_mode).state == "time") ? 1 : 2;
+              last_toggle_ms = millis();
             }
-          }
-        }
 
-        // Linie unterhalb der Headerzeile (nach i == 0)
-        if (i == 1) {
-          it.line(days_line_left_position, calendar_y_pos + (cell_size_height / 2),
-                  days_line_right_position, calendar_y_pos + (cell_size_height / 2));
-        }
-      }
-    
-        // End Draw Calendar
 
-      // Draw event list (obenbuendig mit Eventtitel)
+            clear_bg();
 
-      DynamicJsonDocument doc(12288);
-      DeserializationError err = deserializeJson(doc, id(calendar_json).state.c_str());
-      if (err) {
-        ESP_LOGW("calendar", "JSON parse error: %s", err.c_str());
-      } else {
-        JsonArray entries = doc.as<JsonArray>();
-        ESP_LOGD("calendar", "Calendar JSON ok, %u entries", entries.size());
+            int hh = now.hour;
+            int mm = now.minute;
+            int dd = now.day_of_month;
+            int mo = now.month;
+            if (id(use_12h)) { int h = hh % 12; if (h == 0) h = 12; hh = h; }
 
-        int current_y_position = cal_ystart + 170;  // Start Y
-        int start_x_position   = cal_xstart;        // Start X fuer Datumsblock
-        int date_event_line_padding = 10;           // Abstand Datum <-> Trennlinie
-        const int max_y_position = 472;             // Sicherheitsabstand zum unteren Rand
-        const int events_top_padding = 5;
-        const int event_spacing = 10;
-        const int events_bottom_padding = 5;
-        const int day_spacing = 15;
+            const int off0 = 0;
+            const int off1 = 29;
+            const int off2 = 63;
+            const int off3 = 92;
 
-        int max_event_title_length    = 30;
-        int max_event_subtitle_length = 44;
+            bool show_time = (id(display_mode).state == "time") || (id(display_mode).state == "loop" && id(loop_toggle) == 1);
+            bool show_date = (id(display_mode).state == "date") || (id(display_mode).state == "loop" && id(loop_toggle) == 2);
 
-        // Max. Breite fuer Datumsspalte bestimmen
-        int max_event_date_width = 0;
-        for (JsonVariant entry : entries) {
-          int day_number       = entry["day"].as<int>();
-          const char* day_name = entry["day_name"];
-          int w_num  = get_text_width(&it, id(font_medium_45), "%d", day_number);
-          int w_name = get_text_width(&it, id(font_medium_20), "%s", day_name);
-          int w_max  = (w_num > w_name) ? w_num : w_name;
-          if (w_max > max_event_date_width) max_event_date_width = w_max;
-        }
+            bool do_blink  = id(blink_colon_enabled);
+            bool blink_now = (now.second % 2) == 0;
 
-        // X-Offsets fuer Trennlinie und Eventtexte
-        int event_seperator_x_position = start_x_position + max_event_date_width + date_event_line_padding;
-        int event_start_x_position     = start_x_position + max_event_date_width + date_event_line_padding * 2;
+            if (show_time) {
+              digit(mm % 10, off0);
+              digit(mm / 10, off1);
+              digit(hh % 10, off2);
+              digit(hh / 10, off3);
+              if (!do_blink || blink_now) colon();
+            }
+            if (show_date) {
+              digit(mo % 10, off0);
+              digit(mo / 10, off1);
+              digit(dd % 10, off2);
+              digit(dd / 10, off3);
+              dash();
+            }
 
-        for (JsonVariant entry : entries) {
-          int day_number       = entry["day"].as<int>();
-          const char* day_name = entry["day_name"];
+      # --- Regenbogen-Ziffern, Hintergrund = Background Color ---
+      - addressable_lambda:
+          name: "Clock (Rainbow)"
+          update_interval: 150ms
+          lambda: |-
+            const int N = it.size();
 
-          // Hoehe des Day-Headers (fuer Platzcheck)
-          int day_number_height = get_text_height(&it, id(font_medium_45), "%d", day_number);
-          int day_name_height   = get_text_height(&it, id(font_medium_20), "%s", day_name);
-          int header_block_height = day_number_height + day_name_height;
+            auto clampN = [&](int i)->int { return i < 0 ? 0 : (i >= N ? N - 1 : i); };
 
-          // Wenn selbst der Header nicht mehr passt -> Abbruch
-          if (current_y_position + header_block_height > max_y_position) break;
+            auto hw = [&](int r, int g, int b) -> Color { return Color(r, b, g); };
 
-          // ---- Day Header: obenbuendig mit erster Eventzeile ----
-          it.printf(start_x_position + max_event_date_width / 2,
-                    current_y_position,
-                    id(font_medium_45), TextAlign::TOP_CENTER, "%d", day_number);
-          it.printf(start_x_position + max_event_date_width / 2,
-                    current_y_position + day_number_height - 5,
-                    id(font_medium_20), TextAlign::TOP_CENTER, "%s", day_name);
-          // -------------------------------------------------------
+            auto clear_bg = [&](){
+              Color bg = hw(id(BG_R), id(BG_G), id(BG_B));
+              for (int i=0; i<N; i++) it[i] = bg;
+            };
 
-          int entry_y_position = current_y_position + events_top_padding; // Start fuer Events (rechts)
-          bool drew_any = false;
+            auto wheel = [&](uint8_t p)->Color {
+              uint8_t r, g, b;
+              if (p < 85)       { r = 255 - p * 3; g = 0;         b = p * 3; }
+              else if (p < 170) { p -= 85;         r = 0;         g = p * 3; b = 255 - p * 3; }
+              else              { p -= 170;        r = p * 3;     g = 255 - p * 3; b = 0; }
+              return Color(r, b, g);  // passend zu hw()
+            };
 
-          // Helper fuer ein einzelnes Event (ohne Datum/Tag)
-          auto processEntry = [&](const JsonVariant& item) -> bool {
-            std::string summary = item["summary"].as<std::string>();
-            const char* start = item["start"];
-            const char* end   = item["end"];
-            const char* location_name = item["location_name"];
-            const char* calendar_name = item["calendar_name"];
+            auto now = id(sntp_time).now();
+            if (!now.is_valid()) { clear_bg(); return; }
 
-            int max_title_chars    = max_event_title_length;
-            int max_subtitle_chars = max_event_subtitle_length;
+            static uint32_t last_toggle_ms = 0;
+            if (id(display_mode).state == "loop") {
+              uint32_t dwell_ms = ((id(loop_toggle) == 1) ? id(time_dwell) : id(param_dwell)) * 1000U;
+              uint32_t now_ms = millis();
+              if (last_toggle_ms == 0) last_toggle_ms = now_ms;
+              if (now_ms - last_toggle_ms >= dwell_ms) {
+                id(loop_toggle) = (id(loop_toggle) == 1) ? 2 : 1;
+                last_toggle_ms = now_ms;
+              }
+            } else {
+              // explizit time/date -> loop_toggle passend setzen und Timer resetten
+              id(loop_toggle) = (id(display_mode).state == "time") ? 1 : 2;
+              last_toggle_ms = millis();
+            }
 
-            const char* start_local = item["start_local"];
-            const char* end_local   = item["end_local"];
-            std::string start_time = start_local ? extract_time(start_local) : (start ? extract_time(start) : "");
-            std::string end_time   = end_local   ? extract_time(end_local)   : (end   ? extract_time(end)   : "");
 
-            if (start_time.empty()) {
-              auto get_current_date_str = []() -> std::string {
-                auto t = id(esptime).now();
-                char buf[11];
-                sprintf(buf, "%d-%02d-%02d", t.year, t.month, t.day_of_month);
-                return std::string(buf);
+            clear_bg();
+
+            int hh = now.hour;
+            int mm = now.minute;
+            int dd = now.day_of_month;
+            int mo = now.month;
+            if (id(use_12h)) { int h = hh % 12; if (h == 0) h = 12; hh = h; }
+
+            const int off0 = 0;
+            const int off1 = 29;
+            const int off2 = 63;
+            const int off3 = 92;
+
+            bool show_time = (id(display_mode).state == "time") || (id(display_mode).state == "loop" && id(loop_toggle) == 1);
+            bool show_date = (id(display_mode).state == "date") || (id(display_mode).state == "loop" && id(loop_toggle) == 2);
+
+            static uint8_t phase = 0;
+            phase += 3;
+
+            auto draw_digit_rainbow = [&](int d, int off, uint8_t &pos){
+              auto draw_range = [&](int a, int b){
+                int s=a, e=b; if (s>e) { int t=s; s=e; e=t; }
+                s = clampN(s); e = clampN(e);
+                for (int i=s; i<=e; i++) { it[i] = wheel(pos++); }
               };
-              int days = days_between_dates(start, end);
-              if (days > 1) {
-                if (start == get_current_date_str()) {
-                  days -= 1;
-                  end_time = "uebrig";
-                } else {
-                  end_time = "lang";
-                }
-                start_time = std::to_string(days) + (days > 1 ? " Tage" : " Tag");
-              } else {
-                max_title_chars    += 4;
-                max_subtitle_chars += 6;
+              switch (d) {
+                case 0: draw_range(0+off,11+off); draw_range(16+off,27+off); break;
+                case 1: draw_range(0+off, 3+off); draw_range(16+off,19+off); break;
+                case 2: draw_range(0+off, 7+off); draw_range(12+off,15+off); draw_range(20+off,27+off); break;
+                case 3: draw_range(0+off, 7+off); draw_range(12+off,23+off); break;
+                case 4: draw_range(0+off, 3+off); draw_range( 8+off,19+off); break;
+                case 5: draw_range(4+off,23+off); break;
+                case 6: draw_range(4+off,27+off); break;
+                case 7: draw_range(0+off, 7+off); draw_range(16+off,19+off); break;
+                case 8: draw_range(0+off,27+off); break;
+                case 9: draw_range(0+off,23+off); break;
+                default: break;
+              }
+            };
+
+            if (show_time) {
+              uint8_t p = phase;
+              draw_digit_rainbow(mm % 10, off0, p);
+              draw_digit_rainbow(mm / 10, off1, p);
+              draw_digit_rainbow(hh % 10, off2, p);
+              draw_digit_rainbow(hh / 10, off3, p);
+              if (id(blink_colon_enabled) ? ((now.second % 2) == 0) : true) {
+                if (58 < N) it[58] = wheel(p++);
+                if (61 < N) it[61] = wheel(p++);
               }
             }
-
-            std::string subtitle;
-            if (calendar_name && strlen(calendar_name) > 0) subtitle = std::string(calendar_name);
-            if (location_name && strlen(location_name) > 0) {
-              if (!subtitle.empty()) subtitle += " · ";
-              subtitle += std::string(location_name);
+            if (show_date) {
+              uint8_t p = phase;
+              draw_digit_rainbow(mo % 10, off0, p);
+              draw_digit_rainbow(mo / 10, off1, p);
+              draw_digit_rainbow(dd % 10, off2, p);
+              draw_digit_rainbow(dd / 10, off3, p);
+              if (57 < N) it[57] = wheel(p++);
+              if (62 < N) it[62] = wheel(p++);
             }
 
-            if ((int)subtitle.size() > max_subtitle_chars) subtitle = subtitle.substr(0, max_subtitle_chars - 3) + "...";
-            if ((int)summary.size()  > max_title_chars)    summary  = summary.substr(0,  max_title_chars - 3)    + "...";
+      - addressable_lambda:
+          name: "Clock (Rainbow Smooth)"
+          update_interval: 120ms
+          lambda: |-
+            const int N = it.size();
 
-            int h_summary  = get_text_height(&it, id(font_bold_20), "%s", summary.c_str());
-            int h_time     = get_text_height(&it, id(font_small),   "%s", start_time.c_str());
-            int h_location = 0;
-            std::string location_str;
-            if (location_name && strlen(location_name) > 0) {
-              location_str = std::string(location_name);
-              h_location   = get_text_height(&it, id(font_small), "%s", location_str.c_str());
+            // Hardware-Farbordnung (falls kein Swap noetig: return Color(r,g,b))
+            auto hw = [&](int r, int g, int b) -> Color { return Color(r, b, g); };
+
+            auto clear_bg = [&](){
+              Color bg = hw(id(BG_R), id(BG_G), id(BG_B));
+              for (int i=0; i<N; i++) it[i] = bg;
+            };
+
+            // ---- Pfad-Reihenfolge (einmal sauber eintragen) ----
+            // Platzhalter: linear 0..N-1. Ersetze P[k] = k durch P[k] = path[k] mit deiner echten Liste.
+            static bool path_init = false;
+            static std::vector<uint16_t> P;
+            if (!path_init) {
+              P.resize(N);
+              for (int k = 0; k < N; k++) P[k] = k;  // TODO: hier deine physische Reihenfolge einsetzen
+              path_init = true;
             }
 
-            // Passt das Event komplett?
-            if (entry_y_position + h_summary + h_time + h_location + event_spacing > max_y_position) {
-              ESP_LOGW("calendar", "Skipping event due to lack of space: %s", summary.c_str());
-              return false;
+            auto wheel = [&](uint8_t p)->Color {
+              uint8_t r, g, b;
+              if (p < 85)       { r = 255 - p * 3; g = 0;         b = p * 3; }
+              else if (p < 170) { p -= 85;         r = 0;         g = p * 3; b = 255 - p * 3; }
+              else              { p -= 170;        r = p * 3;     g = 255 - p * 3; b = 0; }
+              return Color(r, b, g);  // passend zu hw()
+            };
+
+            // globaler Verlauf ueber den Pfad
+            static uint8_t phase = 0;
+            phase += 2;                 // Speed
+            const float span = 255.0f;  // Hue-Spanne ueber den gesamten Pfad
+
+            auto color_at = [&](int led_index)->Color {
+              // Rang der LED im Pfad (O(N) ist bei 120 LEDs egal)
+              int rank = 0;
+              for (int k = 0; k < N; k++) { if (P[k] == led_index) { rank = k; break; } }
+              float t = (N <= 1) ? 0.0f : float(rank) / float(N - 1);
+              uint8_t hue = uint8_t(fmodf(phase + t * span, 255.0f));
+              return wheel(hue);
+            };
+
+            auto draw_range = [&](int a, int b){
+              if (a > b) { int t = a; a = b; b = t; }
+              if (a < 0) a = 0; if (b >= N) b = N - 1;
+              for (int i = a; i <= b; i++) it[i] = color_at(i);
+            };
+
+            auto digit = [&](int d, int off){
+              switch (d) {
+                case 0: draw_range(0+off,11+off); draw_range(16+off,27+off); break;
+                case 1: draw_range(0+off, 3+off); draw_range(16+off,19+off); break;
+                case 2: draw_range(0+off, 7+off); draw_range(12+off,15+off); draw_range(20+off,27+off); break;
+                case 3: draw_range(0+off, 7+off); draw_range(12+off,23+off); break;
+                case 4: draw_range(0+off, 3+off); draw_range( 8+off,19+off); break;
+                case 5: draw_range(4+off,23+off); break;
+                case 6: draw_range(4+off,27+off); break;
+                case 7: draw_range(0+off, 7+off); draw_range(16+off,19+off); break;
+                case 8: draw_range(0+off,27+off); break;
+                case 9: draw_range(0+off,23+off); break;
+              }
+            };
+
+            auto colon = [&](){ if (58 < N) it[58] = color_at(58); if (61 < N) it[61] = color_at(61); };
+            auto dash  = [&](){ if (57 < N) it[57] = color_at(57); if (62 < N) it[62] = color_at(62); };
+
+            // --- Zeit holen / Hintergrund fuellen ---
+            auto nowt = id(sntp_time).now();
+            if (!nowt.is_valid()) { clear_bg(); return; }
+            clear_bg();
+
+            // --- Loop-Steuerung echtzeitbasiert ---
+            static uint32_t last_toggle_ms = 0;
+            if (id(display_mode).state == "loop") {
+              uint32_t dwell_ms = ((id(loop_toggle) == 1) ? id(time_dwell) : id(param_dwell)) * 1000U;
+              uint32_t now_ms = millis();
+              if (last_toggle_ms == 0) last_toggle_ms = now_ms;
+              if (now_ms - last_toggle_ms >= dwell_ms) {
+                id(loop_toggle) = (id(loop_toggle) == 1) ? 2 : 1;
+                last_toggle_ms = now_ms;
+              }
+            } else {
+              id(loop_toggle) = (id(display_mode).state == "time") ? 1 : 2;
+              last_toggle_ms = millis();
             }
 
-            // Titel
-            it.printf(event_start_x_position, entry_y_position, id(font_bold_20), TextAlign::TOP_LEFT, "%s", summary.c_str());
-            entry_y_position += h_summary + 2;
+            int hh = nowt.hour;
+            int mm = nowt.minute;
+            int dd = nowt.day_of_month;
+            int mo = nowt.month;
+            if (id(use_12h)) { int h = hh % 12; if (h == 0) h = 12; hh = h; }
 
-            // Zeit
-            if (!start_time.empty()) {
-              it.printf(event_start_x_position, entry_y_position, id(font_small), TextAlign::TOP_LEFT, "%s - %s", start_time.c_str(), end_time.c_str());
-              entry_y_position += h_time + 2;
+            const int off0 = 0, off1 = 29, off2 = 63, off3 = 92;
+
+            bool show_time = (id(loop_toggle) == 1);
+            bool show_date = (id(loop_toggle) == 2);
+
+            if (show_time) {
+              digit(mm % 10, off0);
+              digit(mm / 10, off1);
+              digit(hh % 10, off2);
+              digit(hh / 10, off3);
+              if (!id(blink_colon_enabled) || (nowt.second % 2) == 0) colon();
+            } else {
+              digit(mo % 10, off0);
+              digit(mo / 10, off1);
+              digit(dd % 10, off2);
+              digit(dd / 10, off3);
+              dash();
             }
 
-            // Ort
-            if (!location_str.empty()) {
-              it.printf(event_start_x_position, entry_y_position, id(font_small), TextAlign::TOP_LEFT, "%s", location_str.c_str());
-              entry_y_position += h_location + 2;
-            }
 
-            entry_y_position += event_spacing;
-            drew_any = true;
-            return true;
-          };
 
-          // Zuerst ganztag, dann zeitbasierte
-          JsonArray all_day = entry["all_day"];
-          JsonArray other   = entry["other"];
-          for (JsonVariant item : all_day) { if (!processEntry(item)) break; }
-          for (JsonVariant item : other)   { if (!processEntry(item)) break; }
 
-          // Unterkante des Tagesblocks
-          int day_content_bottom = drew_any
-            ? (entry_y_position - event_spacing)                      // Ende letzter Event
-            : (current_y_position + header_block_height);             // nur Header, keine Events
-
-          // Vertikale Trennlinie fuer den Tag
-          it.line(event_seperator_x_position, current_y_position,
-                  event_seperator_x_position, day_content_bottom);
-
-          // Position fuer naechsten Tag
-          current_y_position = day_content_bottom + events_bottom_padding + day_spacing;
-        }
-      }
-      // End Draw event list
-      // }
+  # Farbkreis 2: Background (sichtbar, steuert BG_R/G/B)
+  - platform: rgb
+    id: bg_color
+    name: "Background"
+    red: out_bg_r
+    green: out_bg_g
+    blue: out_bg_b
+    restore_mode: ALWAYS_ON
