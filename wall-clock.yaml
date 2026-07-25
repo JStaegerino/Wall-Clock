@@ -4,29 +4,26 @@ esphome:
   on_boot:
     priority: -100
     then:
-      # LED-Farbkreis auf gespeicherte Ziffernfarbe setzen und Effekt starten
-      - light.turn_on:
+      # Stage the LED color + effect without turning the light on
+      - light.control:
           id: led_strip
+          state: false
           red: !lambda 'return float(id(LED_R))/255.0f;'
           green: !lambda 'return float(id(LED_G))/255.0f;'
           blue: !lambda 'return float(id(LED_B))/255.0f;'
           effect: "Clock (Solid)"
-      # Background-Farbkreis auf gespeicherte BG-Farbe setzen
-      - light.turn_on:
+      # Stage the background color without turning it on
+      - light.control:
           id: bg_color
+          state: false
           red: !lambda 'return float(id(BG_R))/255.0f;'
           green: !lambda 'return float(id(BG_G))/255.0f;'
           blue: !lambda 'return float(id(BG_B))/255.0f;'
           brightness: 0.7
-      # Switches aus HA in Globals spiegeln
+      # Mirror HA switches into globals
       - lambda: |-
           id(blink_colon_enabled) = id(sw_blink_colon).state;
           id(use_12h)             = id(sw_12h).state;
-      # Warte auf gueltige Zeit, sonst bleibt nur Hintergrund sichtbar
-      - wait_until:
-          condition:
-            lambda: |-
-              return id(sntp_time).now().is_valid();
 
 esp32:
   board: esp32dev
@@ -42,6 +39,8 @@ wifi:
 
 logger:
 api:
+  encryption:
+    key: !secret wall_clock__encryption_key
 
 ota:
   - platform: esphome
@@ -145,7 +144,7 @@ light:
     method: ESP32_I2S_0
     pin: GPIO16
     num_leds: 120
-    restore_mode: ALWAYS_ON
+    restore_mode: ALWAYS_OFF
 
     effects:
       # --- feste Ziffernfarbe aus LED-Farbkreis ---
@@ -209,7 +208,7 @@ light:
 
             // Loop-Modus
             static uint32_t last_toggle_ms = 0;
-            if (id(display_mode).state == "loop") {
+            if (id(display_mode).current_option() == "loop") {
               uint32_t dwell_ms = ((id(loop_toggle) == 1) ? id(time_dwell) : id(param_dwell)) * 1000U;
               uint32_t now_ms = millis();
               if (last_toggle_ms == 0) last_toggle_ms = now_ms;
@@ -219,7 +218,7 @@ light:
               }
             } else {
               // explizit time/date -> loop_toggle passend setzen und Timer resetten
-              id(loop_toggle) = (id(display_mode).state == "time") ? 1 : 2;
+              id(loop_toggle) = (id(display_mode).current_option() == "time") ? 1 : 2;
               last_toggle_ms = millis();
             }
 
@@ -237,8 +236,8 @@ light:
             const int off2 = 63;
             const int off3 = 92;
 
-            bool show_time = (id(display_mode).state == "time") || (id(display_mode).state == "loop" && id(loop_toggle) == 1);
-            bool show_date = (id(display_mode).state == "date") || (id(display_mode).state == "loop" && id(loop_toggle) == 2);
+            bool show_time = (id(display_mode).current_option() == "time") || (id(display_mode).current_option() == "loop" && id(loop_toggle) == 1);
+            bool show_date = (id(display_mode).current_option() == "date") || (id(display_mode).current_option() == "loop" && id(loop_toggle) == 2);
 
             bool do_blink  = id(blink_colon_enabled);
             bool blink_now = (now.second % 2) == 0;
@@ -286,7 +285,7 @@ light:
             if (!now.is_valid()) { clear_bg(); return; }
 
             static uint32_t last_toggle_ms = 0;
-            if (id(display_mode).state == "loop") {
+            if (id(display_mode).current_option() == "loop") {
               uint32_t dwell_ms = ((id(loop_toggle) == 1) ? id(time_dwell) : id(param_dwell)) * 1000U;
               uint32_t now_ms = millis();
               if (last_toggle_ms == 0) last_toggle_ms = now_ms;
@@ -296,7 +295,7 @@ light:
               }
             } else {
               // explizit time/date -> loop_toggle passend setzen und Timer resetten
-              id(loop_toggle) = (id(display_mode).state == "time") ? 1 : 2;
+              id(loop_toggle) = (id(display_mode).current_option() == "time") ? 1 : 2;
               last_toggle_ms = millis();
             }
 
@@ -314,8 +313,8 @@ light:
             const int off2 = 63;
             const int off3 = 92;
 
-            bool show_time = (id(display_mode).state == "time") || (id(display_mode).state == "loop" && id(loop_toggle) == 1);
-            bool show_date = (id(display_mode).state == "date") || (id(display_mode).state == "loop" && id(loop_toggle) == 2);
+            bool show_time = (id(display_mode).current_option() == "time") || (id(display_mode).current_option() == "loop" && id(loop_toggle) == 1);
+            bool show_date = (id(display_mode).current_option() == "date") || (id(display_mode).current_option() == "loop" && id(loop_toggle) == 2);
 
             static uint8_t phase = 0;
             phase += 3;
@@ -439,7 +438,7 @@ light:
 
             // --- Loop-Steuerung echtzeitbasiert ---
             static uint32_t last_toggle_ms = 0;
-            if (id(display_mode).state == "loop") {
+            if (id(display_mode).current_option() == "loop") {
               uint32_t dwell_ms = ((id(loop_toggle) == 1) ? id(time_dwell) : id(param_dwell)) * 1000U;
               uint32_t now_ms = millis();
               if (last_toggle_ms == 0) last_toggle_ms = now_ms;
@@ -448,7 +447,7 @@ light:
                 last_toggle_ms = now_ms;
               }
             } else {
-              id(loop_toggle) = (id(display_mode).state == "time") ? 1 : 2;
+              id(loop_toggle) = (id(display_mode).current_option() == "time") ? 1 : 2;
               last_toggle_ms = millis();
             }
 
@@ -477,9 +476,6 @@ light:
               dash();
             }
 
-
-
-
   # Farbkreis 2: Background (sichtbar, steuert BG_R/G/B)
   - platform: rgb
     id: bg_color
@@ -487,4 +483,4 @@ light:
     red: out_bg_r
     green: out_bg_g
     blue: out_bg_b
-    restore_mode: ALWAYS_ON
+    restore_mode: ALWAYS_OFF
