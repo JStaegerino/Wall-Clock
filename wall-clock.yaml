@@ -29,6 +29,9 @@ esp32:
   board: esp32dev
   framework:
     type: arduino
+    advanced:
+        minimum_chip_revision: "3.1"
+        sram1_as_iram: true
 
 wifi:
   ssid: !secret wifi_ssid
@@ -137,11 +140,11 @@ output:
     write_action: { lambda: 'id(BG_B) = int(state * 255.0f);' }
 
 light:
-  - platform: neopixelbus
+  - platform: esp32_rmt_led_strip
     id: led_strip
     name: "LED"
-    variant: WS2812
-    method: ESP32_I2S_0
+    rgb_order: GRB
+    chipset: WS2812
     pin: GPIO16
     num_leds: 120
     restore_mode: ALWAYS_OFF
@@ -475,6 +478,9 @@ light:
               digit(dd / 10, off3);
               dash();
             }
+
+
+
 
   # Farbkreis 2: Background (sichtbar, steuert BG_R/G/B)
   - platform: rgb
